@@ -84,7 +84,7 @@ if [[ -f out/gpu/libbbnet.dylib ]]; then
     set_rpath "$contents/Frameworks/libbbnet.dylib" @loader_path
     online_module=1
 else
-    echo 'No legacy libbbnet.dylib.'
+    echo 'No regular-online libbbnet.dylib.'
 fi
 seamless_module=0
 if [[ -f out/gpu/libbbseamless.dylib ]]; then

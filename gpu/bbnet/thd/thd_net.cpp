@@ -4,6 +4,7 @@
 // The Hunter's Dream ([fb]['R'|'r'] framing through its STUN port), STUN Binding with the relay
 // HELLO, and hole punching. Adapted from droogie/bbhost src/hle/net.cpp and src/net/stun.cpp
 // (566184a), its poll path.
+#include "thd_filter.h"
 #include "thd_internal.h"
 
 #ifdef _WIN32
@@ -23,6 +24,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -350,7 +352,17 @@ struct UdpPort {
     Relay stun_relay;
     std::condition_variable stun_cv;
     std::map<std::uint64_t, std::chrono::steady_clock::time_point> heard; // addr | port << 32
+    SourceFilter sent; // who may reach the game (thd_filter.h)
+    std::uint64_t dropped = 0;
 };
+// BB_NET_FILTER=0 hands the game datagrams from any source again, as before 0.7.0.
+bool source_filter_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("BB_NET_FILTER");
+        return !(v && v[0] == '0' && !v[1]);
+    }();
+    return on;
+}
 // Bounds on what peers can make this process keep: datagrams the game has not read yet (per
 // socket; the oldest goes first, as a full kernel buffer would drop), and the sources heard from
 // (hole punching looks at the last 20 s; older entries go first once there are too many).
@@ -452,20 +464,73 @@ std::size_t p2p_header(const std::uint8_t* d, std::size_t n, std::uint16_t* src,
 }
 
 void p2p_reader(std::shared_ptr<UdpPort> port) {
-    std::uint8_t buf[2048];
+    // Full-size UDP datagrams, as bbhost v0.2.31's P2P sockets take them.
+    std::vector<std::uint8_t> storage(kMaxDatagram + kRelayHeader + 8);
+    std::uint8_t* buf = storage.data();
     int logs = 0;
     while (!port->stop.load(std::memory_order_relaxed)) {
         if (sock_poll(port->fd, POLLIN, 200) <= 0) continue;
         sockaddr_in sa{};
         socklen_type sl = sizeof(sa);
-        ssize_type n = sock_recvfrom(port->fd, buf, sizeof(buf), true, &sa, &sl);
+        ssize_type n = sock_recvfrom(port->fd, buf, storage.size(), true, &sa, &sl);
         if (n < 0) continue;
+        bool via_relay = false;
         if (n >= 4 && buf[0] == kRelayMagic && buf[1] == kRelayToClient && from_relay_server(sa)) {
+            via_relay = true;
             // A relay delivery: the owner of that relay port's datagram, known as server:port.
             const std::uint16_t from_vport = static_cast<std::uint16_t>((buf[2] << 8) | buf[3]);
             std::memmove(buf, buf + 4, static_cast<std::size_t>(n - 4));
             n -= 4;
             sa.sin_port = bswap16(from_vport);
+        }
+        if (n >= 4 && Signal::IsSignal(buf, static_cast<std::size_t>(n))) {
+            // Another bbhost's signaling datagram (the handshake): the vendored NpSignaling's, on
+            // the dispatcher, where its callbacks into the game belong. Never the game's. Drop
+            // short/oversized packets and bound how many sit on the dispatcher (any sender who
+            // knows the P2P port could otherwise grow memory without a limit).
+            const auto wire = static_cast<std::size_t>(n);
+            if (!Signal::WireOk(wire)) continue;
+            // Only a member of our room, from its address (or through the relay): a stranger's
+            // ActivationRequest would otherwise get an answer, open the source filter and make
+            // the vendored signaling keep a transport and a connection for it.
+            const std::string from = Signal::FromId(buf);
+            Peer member;
+            if (from.empty() || !PeersFindOnline(from, &member) ||
+                !Signal::FromMember(sa.sin_addr.s_addr, via_relay, member.addr, member.local_addr)) {
+                static std::atomic<std::uint64_t> refused{0};
+                const std::uint64_t r = ++refused;
+                if (Trace() || r <= 8 || r % 1000 == 0) {
+                    char ip[32];
+                    write_ipv4(ip, sizeof(ip), sa.sin_addr.s_addr);
+                    Log("net: signaling from %s:%u refused: not a room member's address (%llu refused)", ip,
+                        bswap16(sa.sin_port), static_cast<unsigned long long>(r));
+                }
+                continue;
+            }
+            if (!SignalingQueueTry()) continue;
+            {
+                std::lock_guard lk(port->mu);
+                const std::uint64_t key = source_key(sa.sin_addr.s_addr, sa.sin_port);
+                note_heard(*port, key);
+                // A member's real source (behind some NATs not the port the server announced)
+                // may send the game its datagrams too.
+                port->sent.Sent(key);
+            }
+            std::vector<std::uint8_t> packet(buf, buf + Signal::kPacket);
+            const std::uint32_t from_addr = sa.sin_addr.s_addr;
+            const std::uint16_t from_port = sa.sin_port;
+            static int signal_logs = 0;
+            if (trace_now(signal_logs)) {
+                char ip[32];
+                write_ipv4(ip, sizeof(ip), from_addr);
+                Log("net: signaling datagram kind 0x%02x, %zu bytes <- %s:%u", packet[4], wire, ip,
+                    bswap16(from_port));
+            }
+            DispatchAfter(0, Prio::Signaling, [packet = std::move(packet), from_addr, from_port] {
+                SignalingControl(packet.data(), packet.size(), from_addr, from_port);
+                SignalingQueueDone();
+            });
+            continue;
         }
         std::uint16_t src = 0, dst = 0;
         const std::size_t hdr = p2p_header(buf, static_cast<std::size_t>(n), &src, &dst);
@@ -496,15 +561,27 @@ void p2p_reader(std::shared_ptr<UdpPort> port) {
         bool forwarded = false;
         {
             std::lock_guard lk(port->mu);
-            note_heard(*port, source_key(sa.sin_addr.s_addr, sa.sin_port));
+            const std::uint64_t key = source_key(sa.sin_addr.s_addr, sa.sin_port);
+            note_heard(*port, key);
+            if (source_filter_on() && !port->sent.Allowed(key)) {
+                // Not someone we are talking to: never the game's (a session peer gets our
+                // signaling answer or probes first).
+                const std::uint64_t drops = ++port->dropped;
+                if (Trace() || drops <= 8 || drops % 1000 == 0) {
+                    char ip[32];
+                    write_ipv4(ip, sizeof(ip), sa.sin_addr.s_addr);
+                    Log("net: dropped %lld bytes from %s:%u: not a peer we talk to (%llu dropped)",
+                        static_cast<long long>(n), ip, bswap16(sa.sin_port),
+                        static_cast<unsigned long long>(drops));
+                }
+                continue;
+            }
             auto it = hdr ? port->by_vport.find(dst) : port->by_vport.end();
             if (it != port->by_vport.end()) {
                 q = it->second;
             } else if (!port->by_vport.empty()) {
-                // No socket on that vport (or no header): the first bound vport takes it.
-                // TODO(bbport): drop these when the source is neither a room member nor the relay
-                // server. First contact (STUN answers, the relay, a peer's first datagram after
-                // hole punching) must still get through, which needs testing with live players.
+                // No socket on that vport (or no header): the first bound vport takes it. The
+                // source is one we sent to (above).
                 q = port->by_vport.begin()->second;
                 forwarded = true;
             }
@@ -647,7 +724,8 @@ int dgram_send(int s, const void* buf, std::uint64_t len, int flags, const SceSo
     const sockfd_t fd = sock.port ? sock.port->fd : sock.fd;
     if (!sock_ok(fd)) return static_cast<int>(len);
     if (!to) return net_err(EINVAL);
-    std::uint8_t pkt[2048];
+    thread_local std::vector<std::uint8_t> pkt_storage(kMaxDatagram + 8);
+    std::uint8_t* pkt = pkt_storage.data();
     std::size_t hdr = 0;
     const std::uint16_t dst_vport = bswap16(to->vport);
     if (sock.p2p) {
@@ -666,7 +744,7 @@ int dgram_send(int s, const void* buf, std::uint64_t len, int flags, const SceSo
             hdr = 6;
         }
     }
-    if (hdr + len > sizeof(pkt)) return net_err(EMSGSIZE);
+    if (hdr + len > kMaxDatagram) return net_err(EMSGSIZE);
     if (buf && len) std::memcpy(pkt + hdr, buf, static_cast<std::size_t>(len));
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
@@ -676,8 +754,13 @@ int dgram_send(int s, const void* buf, std::uint64_t len, int flags, const SceSo
     ssize_type n;
     std::uint8_t token[kStunTokenLen];
     sockaddr_in stun_sa{};
+    if (sock.port) {
+        std::lock_guard lk(sock.port->mu);
+        sock.port->sent.Sent(source_key(to->addr, to->port));
+    }
     if (sock.p2p && relay_target(to->addr, to->port, token, &stun_sa)) {
-        std::uint8_t frame[sizeof(pkt) + kRelayHeader];
+        thread_local std::vector<std::uint8_t> frame_storage(kMaxDatagram + 8 + kRelayHeader);
+        std::uint8_t* frame = frame_storage.data();
         frame[0] = kRelayMagic;
         frame[1] = kRelayToServer;
         std::memcpy(frame + 2, token, kStunTokenLen);
@@ -776,7 +859,8 @@ s32 PS4_SYSV_ABI net_bind(int s, const void* addr, int len) {
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_port = in.port;
-    sa.sin_addr.s_addr = INADDR_ANY;
+    // A loopback address the game asked for stays loopback; anything else listens on all.
+    sa.sin_addr.s_addr = (in.addr & 0xff) == 127 ? in.addr : INADDR_ANY;
     if (::bind(sock.fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) < 0) return net_fail();
     return 0;
 }
@@ -1122,6 +1206,7 @@ bool P2pStun(const char* host, std::uint16_t sport, int timeout_ms, std::uint32_
         build_binding_request(req, port->stun_txid, relay != nullptr, have_token ? token : nullptr);
     port->stun_pending = true;
     port->stun_done = false;
+    port->sent.Sent(source_key(sa.sin_addr.s_addr, sa.sin_port)); // the STUN server and its relay
     lk.unlock();
     (void)sock_sendto(port->fd, req, req_len, true, &sa);
     lk.lock();
@@ -1153,6 +1238,55 @@ bool P2pStun(const char* host, std::uint16_t sport, int timeout_ms, std::uint32_
     return true;
 }
 
+// A signaling datagram (the vendored NpSignaling's handshake) from the P2P port to a peer: as the
+// game's datagrams go, through the relay when the peer is relayed, else straight to its address.
+void P2pSignalSend(std::uint32_t addr, std::uint16_t port_host, const void* data, std::size_t len) {
+    std::shared_ptr<UdpPort> port;
+    {
+        std::lock_guard lk(g_net_mu);
+        auto it = g_p2p_ports.find(static_cast<std::uint16_t>(P2pPort()));
+        if (it != g_p2p_ports.end()) port = it->second;
+    }
+    if (!port || !addr || !port_host || !data || len > 512) return;
+    const std::uint16_t port_nbo = bswap16(port_host);
+    {
+        std::lock_guard lk(port->mu);
+        port->sent.Sent(source_key(addr, port_nbo));
+    }
+    std::uint8_t token[kStunTokenLen];
+    sockaddr_in stun_sa{};
+    const bool relayed = relay_target(addr, port_nbo, token, &stun_sa);
+    static int logs = 0;
+    if (trace_now(logs)) {
+        char ip[32];
+        write_ipv4(ip, sizeof(ip), addr);
+        Log("net: signaling datagram kind 0x%02x, %zu bytes -> %s:%u%s", len >= 5 ? static_cast<const std::uint8_t*>(data)[4] : 0,
+            len, ip, port_host, relayed ? " (relay)" : "");
+    }
+    if (relayed) {
+        std::uint8_t frame[kRelayHeader + 512];
+        frame[0] = kRelayMagic;
+        frame[1] = kRelayToServer;
+        std::memcpy(frame + 2, token, kStunTokenLen);
+        std::memcpy(frame + 10, &port_nbo, 2);
+        std::memcpy(frame + kRelayHeader, data, len);
+        (void)sock_sendto(port->fd, frame, kRelayHeader + len, true, &stun_sa);
+        return;
+    }
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = addr;
+    to.sin_port = port_nbo;
+    (void)sock_sendto(port->fd, data, len, true, &to);
+}
+
+// Probing threads at once: the addresses come from the server, so a bad one could otherwise make
+// us spray probes at any host (each thread sends up to 80 over 20 s).
+namespace {
+constexpr int kMaxPunches = 8;
+std::atomic<int> g_punches{0};
+} // namespace
+
 void P2pPunch(const char* label, std::uint32_t addr, std::uint16_t port_host, std::uint32_t local_addr,
               std::uint16_t local_port) {
     std::shared_ptr<UdpPort> port;
@@ -1180,7 +1314,16 @@ void P2pPunch(const char* label, std::uint32_t addr, std::uint16_t port_host, st
         b.sin_port = bswap16(local_port);
         targets.push_back(b);
     }
+    {
+        std::lock_guard lk(port->mu);
+        for (const sockaddr_in& t : targets) port->sent.Sent(source_key(t.sin_addr.s_addr, t.sin_port));
+    }
     const std::string name = label ? label : "peer";
+    if (g_punches.fetch_add(1) >= kMaxPunches) {
+        g_punches.fetch_sub(1);
+        Log("net: punch %s skipped: %d already running", name.c_str(), kMaxPunches);
+        return;
+    }
     std::thread([port, targets, name] {
         const auto start = std::chrono::steady_clock::now();
         int sent = 0;
@@ -1201,6 +1344,7 @@ void P2pPunch(const char* label, std::uint32_t addr, std::uint16_t port_host, st
         write_ipv4(ip, sizeof(ip), targets[0].sin_addr.s_addr);
         Log("net: punch %s %s:%u: %d probes, %s", name.c_str(), ip, bswap16(targets[0].sin_port), sent,
             heard ? "peer heard" : "nothing heard");
+        g_punches.fetch_sub(1);
     }).detach();
 }
 

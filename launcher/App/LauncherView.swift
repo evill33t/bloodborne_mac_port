@@ -91,7 +91,7 @@ struct LauncherView: View {
                         .controlSize(.large)
                         .disabled(!model.canPlay)
                         .help(model.benchmarkProblem ?? "Measures how the game runs on this Mac: about 6 minutes, with its own save and settings")
-                    if model.otherApp != nil {
+                    if model.isBetaApp, model.otherApp != nil {
                         Button(model.isBetaApp ? "Play Regular Version" : "Play Beta", action: model.playOtherApp)
                             .controlSize(.large)
                             .disabled(model.running)
@@ -243,8 +243,8 @@ struct LauncherView: View {
             }
             .formStyle(.grouped)
             Form {
-                if !model.isBetaApp {
-                    onlineBetaInvite
+                if showsBetaRetirement {
+                    betaRetirement
                 }
                 Section("Effects") {
                     ForEach(GameSettings.visualEffects) { effect in
@@ -293,28 +293,24 @@ struct LauncherView: View {
         }
     }
 
-    /// The regular app's invitation to the online play beta (Bloodborne Beta.app next to it).
-    @ViewBuilder private var onlineBetaInvite: some View {
-        Section("Online play (beta)") {
-            if model.otherApp != nil {
-                Label("Bloodborne Beta is installed next to this app", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                Text("Play Beta (below) starts the online beta; Play starts this version, as before.")
+    /// Since 0.7.0 online play is in this app: Bloodborne Beta, if still installed next to it, and
+    /// the beta's own copy of the saves, if it played one.
+    private var showsBetaRetirement: Bool { !model.isBetaApp && (model.otherApp != nil || model.betaSavesToOffer != nil) }
+
+    @ViewBuilder private var betaRetirement: some View {
+        Section("Bloodborne Beta") {
+            Label("Online play is now part of Bloodborne", systemImage: "globe")
+                .font(.headline)
+            Text("Set it up on the Online tab. Bloodborne Beta is no longer needed.")
+                .font(.callout)
+            if model.betaSavesToOffer != nil {
+                Text("The beta played its own copy of your saves.")
                     .font(.caption).foregroundStyle(.secondary)
-                Button("Leave the Beta…") { model.setOnlineBeta(false) }
-            } else if model.onlineBeta {
-                Text("You joined the beta, but it isn't installed yet.")
-                Button("Download the Beta…", action: model.checkForUpdatesNow)
-                    .buttonStyle(.borderedProminent)
-                Button("Leave the Beta") { model.setOnlineBeta(false) }
-                    .buttonStyle(.link)
-            } else {
-                Label("Online play is here, as a beta", systemImage: "globe")
-                    .font(.headline)
-                Text("Co-op with the bells, messages, bloodstains and ghosts through a community server. It installs as a second app, Bloodborne Beta: **this version stays as it is and stays playable**, and you choose which one to start. Your saves are backed up before every beta launch.")
-                    .font(.callout)
-                Button("Join the Beta…") { model.setOnlineBeta(true) }
-                    .buttonStyle(.borderedProminent)
+                Button("Use the Beta's Saves…", action: model.useBetaSaves)
+                    .disabled(model.running)
+            }
+            if model.otherApp != nil {
+                Button("Move Bloodborne Beta to the Trash…", action: model.retireBeta)
                     .disabled(model.running)
             }
         }
@@ -425,9 +421,14 @@ struct LauncherView: View {
                     seamlessRows
                 } else if model.online.pool == .huntersdream {
                     huntersDreamRows
-                } else {
+                }
+            }
+            if model.online.pool == .shadnet {
+                shadnetWarning
+                Section("shadNet account") {
                     shadnetRows
                 }
+                .disabled(!model.online.shadnetAccepted)
             }
             if model.online.pool != .seamless { Section("Connection") {
                 Toggle("Ask the router to forward the co-op port (UPnP)", isOn: $model.online.upnp)
@@ -567,6 +568,24 @@ struct LauncherView: View {
         }
     }
 
+    /// shadNet is opt-in: its protocol sends the password in clear, so the player reads why and
+    /// accepts it before the account is used (`shadnet_insecure_ok=1`, launch_settings.sh).
+    private var shadnetWarning: some View {
+        Section("shadNet: read this first") {
+            Label {
+                Text("shadNet sends your password unencrypted").font(.headline)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+            }
+            Text("The shadNet protocol has no encryption. Your account name and password travel to the shadNet server as plain text, so anyone who can see your network traffic (public or shared Wi-Fi, your network provider, anything between you and the server) can read them.")
+            Text("Make a shadNet account just for this game, with a username and password you have never used anywhere else: not your Apple Account, email, PlayStation, Discord, Steam or any other account. If you have used this password anywhere else, change it there.")
+                .fontWeight(.semibold)
+            Text("The Hunter's Dream pool doesn't have this problem: it signs in with Discord over an encrypted connection and never sees a password.")
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle("I understand: use shadNet, with a password I use nowhere else", isOn: $model.online.shadnetAccepted)
+        }
+    }
+
     @ViewBuilder private var shadnetRows: some View {
         TextField("Server", text: $model.online.shadnetServer, prompt: Text(OnlineSettings.defaultShadnetServer))
         TextField("Account name", text: $model.online.shadnetNpid, prompt: Text("Your shadNet online id"))
@@ -574,7 +593,15 @@ struct LauncherView: View {
         SecureField("Password", text: $model.newShadnetPassword,
                     prompt: Text(model.shadnetPasswordStored ? "Stored in your keychain; type to replace it" : "Kept in your login keychain"))
             .disabled(model.online.shadnetNpid.trimmingCharacters(in: .whitespaces).isEmpty)
-        Text("Register at shadnet.shadps4.net. The shadNet protocol is unencrypted, so use a password you use nowhere else; it goes to your login keychain when the settings are saved (Play, or quitting), never into the file or the log.")
+        if model.online.shadnetAccepted && model.online.online
+            && model.online.shadnetNpid.trimmingCharacters(in: .whitespaces).isEmpty {
+            Label("No account yet: the game will say you are not signed in to the PlayStation Network. Enter your shadNet account name, then the password.",
+                  systemImage: "exclamationmark.circle")
+                .font(.caption).foregroundStyle(.red)
+        }
+        Text(model.online.shadnetAccepted
+             ? "Register at shadnet.shadps4.net. The password goes to your login keychain when the settings are saved (Play, or quitting), never into the file or the log."
+             : "Off until you accept the warning above: the game won't sign in to shadNet.")
             .font(.caption).foregroundStyle(.secondary)
     }
 }

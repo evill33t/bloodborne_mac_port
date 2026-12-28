@@ -508,6 +508,11 @@ do {
     let signal = CrashReport(status: 139, log: "nothing\nuseful", logName: "game.log", system: mac, settings: [], home: home)
     check(signal.cause == nil && signal.summary == "The game stopped unexpectedly (signal 11)." && signal.report.contains("nothing\nuseful"), "signal status, end of log")
     check(CrashReport.redact("/Users/someone/x and /Users/hunter/y", home: home) == "~/x and ~/y", "other user folders redacted")
+    let ini = "online=1\nthd_online_id=Hunter\nthd_token=abc123.def\nshadnet_password = \"p@ss\"\nthd_token=keychain\nshadnet_token=\nsaves=/Users/hunter/s"
+    check(CrashReport.redact(ini, home: home) == "online=1\nthd_online_id=Hunter\nthd_token=<redacted>\nshadnet_password = \"<redacted>\"\nthd_token=keychain\nshadnet_token=\nsaves=~/s",
+          "online secrets in bbport.ini redacted, keychain and empty kept")
+    check(CrashReport.redact("export BB_THD_TOKEN=xyz BB_SHADNET_PASSWORD=pw", home: home) == "export BB_THD_TOKEN=<redacted> BB_SHADNET_PASSWORD=<redacted>",
+          "online secrets in variables redacted")
 
     let query = URLComponents(url: crash.issueURL, resolvingAgainstBaseURL: false)!.queryItems ?? []
     check(crash.issueURL.absoluteString.hasPrefix("https://github.com/Wooloomooloo2/bloodborne_mac_port/issues/new?"), "issue link")
@@ -586,8 +591,9 @@ do {
     check(defaults.shadnetServer == "" && defaults.shadnetNpid == "" && defaults.shadnetPassword == .none, "default shadNet: nothing")
     check(defaults.thdOnlineId == "" && defaults.thdToken == .none && !defaults.hasSecretInFile, "default Hunter's Dream: nothing")
 
-    let read = OnlineSettings(ini: IniFile(text: "online=1\nonline_pool=shadnet\nshadnet_server=example.org:31313\nshadnet_npid=hunter\nshadnet_password=keychain\nthd_online_id=dreamer\nthd_token=abc123\nupnp=0\np2p_port=0\ncommunity_server=https://example.org\n"))
-    check(read.online && read.pool == .shadnet && read.shadnetServer == "example.org:31313" && read.shadnetNpid == "hunter", "read shadNet keys")
+    check(!defaults.shadnetAccepted && !defaults.usesShadnet, "shadNet is opt-in")
+    let read = OnlineSettings(ini: IniFile(text: "online=1\nonline_pool=shadnet\nshadnet_insecure_ok=1\nshadnet_server=example.org:31313\nshadnet_npid=hunter\nshadnet_password=keychain\nthd_online_id=dreamer\nthd_token=abc123\nupnp=0\np2p_port=0\ncommunity_server=https://example.org\n"))
+    check(read.online && read.pool == .shadnet && read.shadnetAccepted && read.usesShadnet && read.shadnetServer == "example.org:31313" && read.shadnetNpid == "hunter", "read shadNet keys")
     check(read.shadnetPassword == .keychain && read.thdOnlineId == "dreamer" && read.thdToken == .inFile("abc123"), "read secrets as stored")
     check(!read.upnp && read.p2pPort == 0 && read.hasSecretInFile, "read upnp, port, a token in the file")
     // The shell's rules: flags are exactly 0 or 1; a bad port or pool is ignored.
@@ -596,11 +602,12 @@ do {
     check(OnlineSettings.port(from: "3658") == 3658 && OnlineSettings.port(from: "0") == 0 && OnlineSettings.port(from: "65535") == 65535, "ports")
     check(OnlineSettings.port(from: "65536") == nil && OnlineSettings.port(from: "") == nil && OnlineSettings.port(from: "12a") == nil, "bad ports")
     check(OnlineSettings.port(from: "-1") == nil && OnlineSettings.port(from: "123456") == nil && OnlineSettings.port(from: "٣") == nil, "digits only, five at most")
-    // The pool when the file names none (launch_settings.sh): shadNet only for a file that holds
-    // only a shadNet account.
-    check(OnlineSettings(ini: IniFile(text: "online=1\nshadnet_npid=hunter\n")).pool == .shadnet, "only a shadNet account: shadNet")
+    // With no pool key, preserve regular accounts; new configurations use seamless. shadNet is opt-in.
+    check(OnlineSettings(ini: IniFile(text: "online=1\nshadnet_npid=hunter\n")).pool == .huntersdream, "only a shadNet account: still The Hunter's Dream")
+    let unaccepted = OnlineSettings(ini: IniFile(text: "online_pool=shadnet\nshadnet_insecure_ok=yes\n"))
+    check(unaccepted.pool == .shadnet && !unaccepted.shadnetAccepted && !unaccepted.usesShadnet, "shadNet chosen, warning not accepted")
     check(OnlineSettings(ini: IniFile(text: "shadnet_npid=hunter\nthd_online_id=dreamer\n")).pool == .huntersdream, "both accounts: The Hunter's Dream")
-    check(OnlineSettings(ini: IniFile(text: "online=1\n")).pool == .seamless, "no account: The Hunter's Dream")
+    check(OnlineSettings(ini: IniFile(text: "online=1\n")).pool == .seamless, "no account: Seamless Co-op")
 
     // Round trip: every key written as the shell reads it; other keys and the order kept.
     var file = IniFile(text: "# header\nupscaler=metalfx\ncommunity_server=https://example.org\nshadnet_webapi=http://example.org:31315\n")
@@ -611,7 +618,7 @@ do {
     let back = OnlineSettings(ini: file)
     check(back.online == read.online && back.pool == read.pool && back.shadnetNpid == read.shadnetNpid, "round trip accounts")
     check(back.shadnetPassword == .keychain && back.thdToken == .inFile("abc123") && back.thdOnlineId == "dreamer", "round trip secrets unchanged")
-    check(back.upnp == read.upnp && back.p2pPort == read.p2pPort, "round trip upnp and port")
+    check(back.upnp == read.upnp && back.p2pPort == read.p2pPort && back.shadnetAccepted, "round trip upnp, port, shadNet opt-in")
     check(file["online"] == "1" && file["online_pool"] == "shadnet" && file["upnp"] == "0" && file["p2p_port"] == "0", "keys as the shell reads them")
     check(file["shadnet_server"] == nil && file["shadnet_password"] == "keychain" && file["thd_token"] == "abc123", "blank server removed; secrets as read")
     check(file["community_server"] == "https://example.org" && file["shadnet_webapi"] == "http://example.org:31315" && file["upscaler"] == "metalfx", "other keys kept")
@@ -621,7 +628,9 @@ do {
     cleared.online = false
     cleared.upnp = true
     cleared.p2pPort = 65535
+    cleared.shadnetAccepted = false
     cleared.apply(to: &file)
+    check(file["shadnet_insecure_ok"] == nil, "opt-in withdrawn: key removed")
     check(file["shadnet_npid"] == nil && file["online"] == "0" && file["upnp"] == "1" && file["p2p_port"] == "65535", "cleared account; flags written explicitly")
     // The shell reads what the launcher wrote (scripts/launch_settings.sh).
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("launcher-online-\(getpid()).ini")
@@ -808,6 +817,28 @@ do {
     check((try? Updates.newestBeta(json: betaJSON, installed: nil))??.zip.lastPathComponent == "Bloodborne-OnlineBeta-macOS-0.7.0-beta2.zip", "the beta's own zip")
     check(offered("0.7.0-beta1", betaApp: true) == "mac-v0.7.0-beta2" && offered("0.7.0-beta2", betaApp: true) == nil, "the beta app: next beta; up to date")
     check(offered("0.7.0-beta2", tests: true, betaApp: true) == nil, "the beta app: never a regular version")
+    // 0.7.0: online play in the regular app. 0.5.x moves to it; a beta app stays on its beta.
+    let fullJSON = Data(("[" + [release("mac-v0.7.0"), release("mac-v0.7.0-beta3", prerelease: true,
+                                asset: "Bloodborne-OnlineBeta-macOS-0.7.0-beta3.zip"), release("mac-v0.5.17")]
+        .joined(separator: ",") + "]").utf8)
+    check(((try? Updates.newest(json: fullJSON, current: v("0.5.17"), includeTestBuilds: false)) ?? nil)?.tag == "mac-v0.7.0",
+          "0.7.0 reaches the regular app")
+    check(((try? Updates.newest(json: fullJSON, current: v("0.7.0-beta3"), includeTestBuilds: true, betaApp: true)) ?? nil) == nil,
+          "the beta app isn't replaced by the regular one")
+    do {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("bb-beta-saves-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let betaDir = root.appendingPathComponent("savedata-beta"), regular = root.appendingPathComponent("user/savedata")
+        var betaConf = LaunchConfig()
+        betaConf.saveDir = betaDir
+        check(SaveFolder.betaSavesToOffer(betaConfig: betaConf, betaSaveDir: betaDir, current: regular) == nil, "beta saves: none yet")
+        try? FileManager.default.createDirectory(at: betaDir.appendingPathComponent("SPRJ0005"), withIntermediateDirectories: true)
+        try? Data([1]).write(to: betaDir.appendingPathComponent("SPRJ0005/userdata0000"))
+        check(SaveFolder.betaSavesToOffer(betaConfig: betaConf, betaSaveDir: betaDir, current: regular) == betaDir, "beta saves: offered")
+        check(SaveFolder.betaSavesToOffer(betaConfig: betaConf, betaSaveDir: betaDir, current: betaDir) == nil, "beta saves: already used")
+        check(SaveFolder.betaSavesToOffer(betaConfig: LaunchConfig(), betaSaveDir: betaDir, current: regular) == nil,
+              "beta saves: the beta shared the regular saves")
+    }
     check(Updates.isBetaApp(bundleIdentifier: Updates.betaBundleIdentifier) && !Updates.isBetaApp(bundleIdentifier: Updates.bundleIdentifier)
           && Updates.appName(beta: true) == "Bloodborne Beta.app", "beta identity")
     let betaInfo: [String: Any] = ["CFBundleIdentifier": Updates.betaBundleIdentifier, "CFBundleVersion": "0.7.0-beta2"]
