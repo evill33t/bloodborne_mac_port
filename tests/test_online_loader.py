@@ -18,6 +18,8 @@ class OnlineLoaderTests(unittest.TestCase):
         main = cls.base / 'main.c'
         main.write_text(r'''
 #include "runtime.h"
+#include "runtime_save_txn.h"
+#include "gpu/bbgpu.h"
 #include <stdlib.h>
 #include <stdio.h>
 const char *runtime_symbol(const char *name) { return name; }
@@ -27,8 +29,29 @@ int32_t runtime_thread_spawn(void **t, void *(ABI *f)(void *), void *a, uint64_t
 int32_t runtime_thread_join_spawned(void *t, void **r) { (void)t; (void)r; return 0; }
 void runtime_thread_exit_spawned(void *r) { (void)r; abort(); }
 int runtime_memory_is_mapped(uintptr_t a, uint64_t s) { (void)a; (void)s; return 0; }
+/* Seamless-only services are linked into runtime_net.c too. The regular loader cases must
+ * never invoke them; abort makes an accidental backend switch fail the fixture. */
+void runtime_thread_attach_host(const char *n) { (void)n; abort(); }
+int runtime_memory_protection(uintptr_t a, uintptr_t *s, uintptr_t *e, uint32_t *p) {
+    (void)a; (void)s; (void)e; (void)p; abort();
+}
+const uint64_t *runtime_memory_generation(void) { abort(); }
+int32_t runtime_coop_record_trophy(int32_t id) { (void)id; abort(); }
+void *runtime_low_map(size_t s, int p) { (void)s; (void)p; abort(); }
+void bbgpu_coop_publish(const BbCoopUi *v) { (void)v; abort(); }
+int bbgpu_coop_next_command(BbCoopCommand *c) { (void)c; abort(); }
+int bbgpu_coop_take_portrait(uint8_t *p, uint32_t n) { (void)p; (void)n; abort(); }
+int runtime_reward_lookup(const char *s, uint64_t id, const void *p, size_t n, int slot) {
+    (void)s; (void)id; (void)p; (void)n; (void)slot; abort();
+}
+int runtime_reward_begin(const char *s, uint64_t id, const void *p, size_t n, int slot) {
+    (void)s; (void)id; (void)p; (void)n; (void)slot; abort();
+}
+int runtime_reward_arm(uint64_t id, int slot) { (void)id; (void)slot; abort(); }
+int runtime_reward_disarm(uint64_t id) { (void)id; abort(); }
+int runtime_reward_cancel_before_apply(uint64_t id) { (void)id; abort(); }
 int main(void) {
-    runtime_net_configure("/fixture", "CUSA03173", "fixture", "1.09");
+    runtime_net_configure("/fixture", "CUSA03173", "fixture", "1.09", "/fixture-user");
     printf("address=%lu\n", (unsigned long)runtime_net_resolve("sceNetInit"));
 }
 ''')
